@@ -1,0 +1,23 @@
+# User-provided modeling references and local credentials
+modules/
+sdk.txt
+
+# Local Kaiwu SDK wheel and examples
+*.whl
+test.py
+
+# Runtime outputs and temporary files
+outputs/
+tmp/
+*.log
+
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# macOS metadata
+.DS_Store
