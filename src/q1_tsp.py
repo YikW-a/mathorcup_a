@@ -80,6 +80,72 @@ def flatten_q1_index(customer_row: int, route_pos: int, n: int) -> int:
     return customer_row * n + route_pos
 
 
+def estimate_auto_constraint_penalties(
+    objective,
+    customer_violation,
+    position_violation,
+    fallback: Q1PenaltyConfig,
+) -> Q1PenaltyConfig:
+    """Estimate one-hot penalties using Kaiwu's official get_min_penalty helper."""
+
+    try:
+        customer_penalty = float(kw.core.get_min_penalty(objective, customer_violation))
+        position_penalty = float(kw.core.get_min_penalty(objective, position_violation))
+    except Exception:
+        return fallback
+
+    if customer_penalty <= 0 or position_penalty <= 0:
+        return fallback
+    return Q1PenaltyConfig(
+        customer_penalty=customer_penalty,
+        position_penalty=position_penalty,
+    )
+
+
+def estimate_q1_auto_penalties(
+    travel_time: pd.DataFrame,
+    customer_ids: list[int],
+    fallback: Q1PenaltyConfig | None = None,
+) -> Q1PenaltyConfig:
+    fallback = fallback or Q1PenaltyConfig()
+    n = len(customer_ids)
+    customer_index = {idx: customer_id for idx, customer_id in enumerate(customer_ids)}
+    x = kw.core.ndarray((n, n), "x_penalty", kw.core.Binary)
+    start_cost = kw.core.quicksum(
+        [float(travel_time.loc[0, customer_index[row]]) * x[row, 0] for row in range(n)]
+    )
+    inter_cost = kw.core.quicksum(
+        [
+            float(travel_time.loc[customer_index[row], customer_index[col]]) * x[row, pos] * x[col, pos + 1]
+            for pos in range(n - 1)
+            for row in range(n)
+            for col in range(n)
+        ]
+    )
+    end_cost = kw.core.quicksum(
+        [float(travel_time.loc[customer_index[row], 0]) * x[row, n - 1] for row in range(n)]
+    )
+    objective = start_cost + inter_cost + end_cost
+    position_violation = kw.core.quicksum(
+        [
+            (kw.core.quicksum([x[row, pos] for row in range(n)]) - 1) ** 2
+            for pos in range(n)
+        ]
+    )
+    customer_violation = kw.core.quicksum(
+        [
+            (kw.core.quicksum([x[row, pos] for pos in range(n)]) - 1) ** 2
+            for row in range(n)
+        ]
+    )
+    return estimate_auto_constraint_penalties(
+        objective=objective,
+        customer_violation=customer_violation,
+        position_violation=position_violation,
+        fallback=fallback,
+    )
+
+
 def build_q1_qubo_matrix(
     travel_time: pd.DataFrame,
     customer_ids: list[int],
@@ -231,7 +297,7 @@ def build_q1_tsp_model(
     customer_ids: list[int],
     penalties: Q1PenaltyConfig | None = None,
 ):
-    penalties = penalties or Q1PenaltyConfig()
+    fallback_penalties = penalties or Q1PenaltyConfig()
     n = len(customer_ids)
     customer_index = {idx: customer_id for idx, customer_id in enumerate(customer_ids)}
 
@@ -252,7 +318,8 @@ def build_q1_tsp_model(
     end_cost = kw.core.quicksum(
         [float(travel_time.loc[customer_index[row], 0]) * x[row, n - 1] for row in range(n)]
     )
-    model.set_objective(start_cost + inter_cost + end_cost)
+    objective = start_cost + inter_cost + end_cost
+    model.set_objective(objective)
 
     position_violation = kw.core.quicksum(
         [
@@ -266,6 +333,15 @@ def build_q1_tsp_model(
             for row in range(n)
         ]
     )
+    if penalties is None:
+        penalties = estimate_auto_constraint_penalties(
+            objective=objective,
+            customer_violation=customer_violation,
+            position_violation=position_violation,
+            fallback=fallback_penalties,
+        )
+    else:
+        penalties = fallback_penalties
     model.add_constraint(
         customer_violation == 0,
         "customer_once",
@@ -342,10 +418,30 @@ def export_q1_qubo_matrix_csv(
     raw_stats = matrix_precision_stats(raw_mat)
     raw_ising_stats = qubo_to_ising_precision_stats(raw_mat)
     if platform_int8:
-        qubo_mat, export_penalties, method, scale_factor = adapt_q1_matrix_for_platform_int8(
+        auto_penalties = estimate_q1_auto_penalties(
             travel_time=travel_time,
             customer_ids=customer_ids,
+            fallback=penalties or Q1PenaltyConfig(),
         )
+        auto_matrix = build_q1_qubo_matrix(travel_time, customer_ids, penalties=auto_penalties)
+        auto_matrix = kw.qubo.adjust_qubo_matrix_precision(auto_matrix).astype(int)
+        auto_stats = matrix_precision_stats(auto_matrix)
+        auto_ising_stats = qubo_to_ising_precision_stats(auto_matrix)
+        if (
+            auto_stats["int8_feasible"]
+            and auto_ising_stats["ising_int8_feasible"]
+            and auto_ising_stats["qubo_bit_width_feasible"]
+        ):
+            qubo_mat = auto_matrix
+            export_penalties = auto_penalties
+            method = "kaiwu_get_min_penalty_then_kaiwu_adjust_qubo_matrix_precision"
+            scale_factor = None
+        else:
+            qubo_mat, export_penalties, method, scale_factor = adapt_q1_matrix_for_platform_int8(
+                travel_time=travel_time,
+                customer_ids=customer_ids,
+            )
+            method = f"fallback_manual_{method}"
         export_profile = "platform_int8"
     else:
         export_penalties = penalties or Q1PenaltyConfig()

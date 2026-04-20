@@ -17,7 +17,7 @@ from heuristics import (
 )
 from kaiwu_backend import create_cim_solver, create_sa_solver
 from precision_export import export_platform_matrix_pair
-from q1_tsp import Q1PenaltyConfig
+from q1_tsp import Q1PenaltyConfig, estimate_auto_constraint_penalties
 
 
 @dataclass(slots=True)
@@ -127,6 +127,65 @@ def calibrate_q3_penalties(
     )
 
 
+def estimate_q3_auto_penalties(
+    nodes: pd.DataFrame,
+    travel_time: pd.DataFrame,
+    customer_ids: list[int],
+    anchor_prev: int,
+    anchor_next: int,
+    t_prev: int,
+    fallback: Q1PenaltyConfig | None = None,
+) -> Q1PenaltyConfig:
+    fallback = fallback or calibrate_q3_penalties(
+        nodes=nodes,
+        travel_time=travel_time,
+        customer_ids=customer_ids,
+        anchor_prev=anchor_prev,
+        anchor_next=anchor_next,
+        t_prev=t_prev,
+    )
+    n = len(customer_ids)
+    x = kw.core.ndarray((n, n), "x_penalty", kw.core.Binary)
+    start_cost = kw.core.quicksum(
+        [float(travel_time.loc[anchor_prev, customer_ids[row]]) * x[row, 0] for row in range(n)]
+    )
+    inter_cost = kw.core.quicksum(
+        [
+            float(travel_time.loc[customer_ids[row], customer_ids[col]]) * x[row, pos] * x[col, pos + 1]
+            for pos in range(n - 1)
+            for row in range(n)
+            for col in range(n)
+        ]
+    )
+    end_cost = kw.core.quicksum(
+        [float(travel_time.loc[customer_ids[row], anchor_next]) * x[row, n - 1] for row in range(n)]
+    )
+    weights, _ = compute_q3_window_penalty_matrix(
+        nodes=nodes,
+        travel_time=travel_time,
+        customer_ids=customer_ids,
+        anchor_prev=anchor_prev,
+        anchor_next=anchor_next,
+        t_prev=t_prev,
+    )
+    tw_cost = kw.core.quicksum(
+        [float(weights[row, pos]) * x[row, pos] for row in range(n) for pos in range(n)]
+    )
+    objective = start_cost + inter_cost + end_cost + tw_cost
+    position_violation = kw.core.quicksum(
+        [(kw.core.quicksum([x[row, pos] for row in range(n)]) - 1) ** 2 for pos in range(n)]
+    )
+    customer_violation = kw.core.quicksum(
+        [(kw.core.quicksum([x[row, pos] for pos in range(n)]) - 1) ** 2 for row in range(n)]
+    )
+    return estimate_auto_constraint_penalties(
+        objective=objective,
+        customer_violation=customer_violation,
+        position_violation=position_violation,
+        fallback=fallback,
+    )
+
+
 def build_q3_window_model(
     nodes: pd.DataFrame,
     travel_time: pd.DataFrame,
@@ -136,7 +195,7 @@ def build_q3_window_model(
     t_prev: int,
     penalties: Q1PenaltyConfig | None = None,
 ):
-    penalties = calibrate_q3_penalties(
+    fallback_penalties = calibrate_q3_penalties(
         nodes=nodes,
         travel_time=travel_time,
         customer_ids=customer_ids,
@@ -175,7 +234,8 @@ def build_q3_window_model(
     tw_cost = kw.core.quicksum(
         [float(weights[row, pos]) * x[row, pos] for row in range(n) for pos in range(n)]
     )
-    model.set_objective(start_cost + inter_cost + end_cost + tw_cost)
+    objective = start_cost + inter_cost + end_cost + tw_cost
+    model.set_objective(objective)
 
     position_violation = kw.core.quicksum(
         [(kw.core.quicksum([x[row, pos] for row in range(n)]) - 1) ** 2 for pos in range(n)]
@@ -183,6 +243,15 @@ def build_q3_window_model(
     customer_violation = kw.core.quicksum(
         [(kw.core.quicksum([x[row, pos] for pos in range(n)]) - 1) ** 2 for row in range(n)]
     )
+    if penalties is None:
+        penalties = estimate_auto_constraint_penalties(
+            objective=objective,
+            customer_violation=customer_violation,
+            position_violation=position_violation,
+            fallback=fallback_penalties,
+        )
+    else:
+        penalties = fallback_penalties
     model.add_constraint(customer_violation == 0, "customer_once", penalty=penalties.customer_penalty)
     model.add_constraint(position_violation == 0, "position_once", penalty=penalties.position_penalty)
     return model, x, tau
@@ -197,14 +266,13 @@ def build_q3_window_qubo_matrix(
     t_prev: int,
     penalties: Q1PenaltyConfig | None = None,
 ) -> tuple[np.ndarray, list[float]]:
-    penalties = calibrate_q3_penalties(
+    penalties = penalties or calibrate_q3_penalties(
         nodes=nodes,
         travel_time=travel_time,
         customer_ids=customer_ids,
         anchor_prev=anchor_prev,
         anchor_next=anchor_next,
         t_prev=t_prev,
-        penalties=penalties,
     )
     n = len(customer_ids)
     qubo_matrix = np.zeros((n * n, n * n), dtype=float)
@@ -526,7 +594,7 @@ def export_q3_subproblem_matrices(
         anchor_prev = 0 if start == 0 else initial_route_order[start - 1]
         anchor_next = 0 if end == len(initial_route_order) else initial_route_order[end]
         t_prev = anchor_times[start]
-        qubo_matrix, tau = build_q3_window_qubo_matrix(
+        fallback_penalties = calibrate_q3_penalties(
             nodes=nodes,
             travel_time=travel_time,
             customer_ids=window_customers,
@@ -534,12 +602,51 @@ def export_q3_subproblem_matrices(
             anchor_next=anchor_next,
             t_prev=t_prev,
         )
+        export_penalties = estimate_q3_auto_penalties(
+            nodes=nodes,
+            travel_time=travel_time,
+            customer_ids=window_customers,
+            anchor_prev=anchor_prev,
+            anchor_next=anchor_next,
+            t_prev=t_prev,
+            fallback=fallback_penalties,
+        )
+        qubo_matrix, tau = build_q3_window_qubo_matrix(
+            nodes=nodes,
+            travel_time=travel_time,
+            customer_ids=window_customers,
+            anchor_prev=anchor_prev,
+            anchor_next=anchor_next,
+            t_prev=t_prev,
+            penalties=export_penalties,
+        )
         csv_path = export_dir / f"q3_window_{window_idx:02d}.csv"
         platform_export = export_platform_matrix_pair(
             qubo_matrix=qubo_matrix,
             qubo_csv_path=csv_path,
             platform_int8=platform_int8,
         )
+        precision_method = f"kaiwu_get_min_penalty_then_{platform_export.precision_adaption_method}"
+        if platform_int8 and not (
+            platform_export.int8_feasible
+            and platform_export.ising_int8_feasible
+            and platform_export.qubo_bit_width_feasible
+        ):
+            qubo_matrix, tau = build_q3_window_qubo_matrix(
+                nodes=nodes,
+                travel_time=travel_time,
+                customer_ids=window_customers,
+                anchor_prev=anchor_prev,
+                anchor_next=anchor_next,
+                t_prev=t_prev,
+                penalties=fallback_penalties,
+            )
+            platform_export = export_platform_matrix_pair(
+                qubo_matrix=qubo_matrix,
+                qubo_csv_path=csv_path,
+                platform_int8=platform_int8,
+            )
+            precision_method = f"fallback_manual_{platform_export.precision_adaption_method}"
         window_exports.append(
             {
                 "window_index": window_idx,
@@ -568,7 +675,7 @@ def export_q3_subproblem_matrices(
                 "raw_int8_feasible": platform_export.raw_int8_feasible,
                 "raw_ising_coefficient_abs_max": platform_export.raw_ising_coefficient_abs_max,
                 "raw_qubo_bit_width_feasible": platform_export.raw_qubo_bit_width_feasible,
-                "precision_adaption_method": platform_export.precision_adaption_method,
+                "precision_adaption_method": precision_method,
                 "qubo_csv_path": platform_export.qubo_csv_path,
                 "ising_csv_path": platform_export.ising_csv_path,
             }

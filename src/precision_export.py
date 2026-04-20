@@ -82,9 +82,11 @@ def adapt_qubo_for_platform_int8(qubo_matrix: np.ndarray) -> tuple[np.ndarray, s
     """Use Kaiwu's official QUBO precision adapter and bit-width check."""
 
     adjusted = kw.qubo.adjust_qubo_matrix_precision(np.asarray(qubo_matrix)).astype(int)
+    adjusted_stats = matrix_precision_stats(adjusted)
     try:
         kw.qubo.check_qubo_matrix_bit_width(adjusted)
-        return adjusted, "kaiwu_adjust_qubo_matrix_precision"
+        if adjusted_stats["int8_feasible"]:
+            return adjusted, "kaiwu_adjust_qubo_matrix_precision"
     except ValueError:
         pass
 
@@ -97,11 +99,14 @@ def adapt_qubo_for_platform_int8(qubo_matrix: np.ndarray) -> tuple[np.ndarray, s
         compressed = np.rint(adjusted * scale_factor)
         compressed = np.clip(compressed, INT8_MIN, INT8_MAX).astype(int)
         compressed = kw.qubo.adjust_qubo_matrix_precision(compressed).astype(int)
+        compressed_stats = matrix_precision_stats(compressed)
         try:
             kw.qubo.check_qubo_matrix_bit_width(compressed)
-            return compressed, "dynamic_range_compression_then_kaiwu_adjust"
+            if compressed_stats["int8_feasible"]:
+                return compressed, "dynamic_range_compression_then_kaiwu_adjust"
         except ValueError:
-            scale_factor *= 0.95
+            pass
+        scale_factor *= 0.95
 
     return compressed, "dynamic_range_compression_then_kaiwu_adjust_unverified"
 
@@ -167,4 +172,3 @@ def export_platform_matrix_pair(
         raw_ising_multiplier=float(raw_ising_stats["ising_multiplier"]),
         raw_qubo_bit_width_feasible=bool(raw_ising_stats["qubo_bit_width_feasible"]),
     )
-
