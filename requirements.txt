@@ -1,0 +1,22 @@
+# Core scientific computing
+numpy>=1.26,<2.0
+pandas>=2.2,<3.0
+scipy>=1.13,<2.0
+
+# Excel and document parsing
+openpyxl>=3.1,<4.0
+pypdf>=4.2,<5.0
+pdfplumber>=0.11,<1.0
+
+# Visualization
+matplotlib>=3.8,<4.0
+seaborn>=0.13,<1.0
+
+# Modeling / optimization helpers
+networkx>=3.3,<4.0
+ortools>=9.9,<10.0
+tqdm>=4.66,<5.0
+
+# Notebook / interactive analysis
+jupyterlab>=4.2,<5.0
+ipykernel>=6.29,<7.0
